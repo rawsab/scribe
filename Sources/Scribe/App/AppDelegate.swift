@@ -1,8 +1,11 @@
 import AppKit
+import SwiftUI
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
-    private let dictation = DictationController()
+    private let vocabulary = CustomVocabularyStore()
+    private lazy var dictation = DictationController(vocabulary: vocabulary)
+    private var vocabularyWindow: NSWindow?
     private let shortcut = GlobalShortcut()
     private var item: NSStatusItem!
     private var startItem: NSMenuItem!
@@ -32,6 +35,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         shortcutItem.submenu = shortcutMenu
         menu.addItem(shortcutItem)
+        _ = add("Custom Vocabulary…", #selector(showVocabulary), to: menu)
         setupItem = add("Set Up Speech Recognition…", #selector(setupSpeech), to: menu)
         _ = add("Reset Overlay Position", #selector(resetOverlayPosition), to: menu)
         menu.addItem(.separator())
@@ -102,6 +106,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func startDictation() { dictation.start() }
     @objc private func setupSpeech() { dictation.prepareSpeech() }
     @objc private func resetOverlayPosition() { dictation.resetOverlayPosition() }
+
+    @objc private func showVocabulary() {
+        if vocabularyWindow == nil {
+            let window = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 420, height: 340),
+                styleMask: [.titled, .closable, .resizable],
+                backing: .buffered,
+                defer: false
+            )
+            window.title = "Custom Vocabulary"
+            window.isReleasedWhenClosed = false
+            window.contentView = NSHostingView(rootView: CustomVocabularyView(store: vocabulary))
+            window.center()
+            vocabularyWindow = window
+        }
+        NSApp.activate()
+        vocabularyWindow?.makeKeyAndOrderFront(nil)
+    }
 
     @objc private func selectShortcut(_ sender: NSMenuItem) {
         guard let value = sender.representedObject as? String,

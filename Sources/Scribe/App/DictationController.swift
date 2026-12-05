@@ -2,6 +2,7 @@ import AppKit
 
 @MainActor
 final class DictationController {
+    private let vocabularyStore: CustomVocabularyStore
     private let model = OverlayModel()
     private lazy var overlay = OverlayWindow(model: model)
     private(set) var session = DictationSession() {
@@ -17,13 +18,20 @@ final class DictationController {
     private var speechSetup: Task<Void, Never>?
     private var destination: Result<InputDestination, DictationInsertionError>?
     private var insertion: Task<Void, Never>?
-    private(set) var speechIsReady = false
+    private var preparedWithVocabulary: Bool?
 
     var canStart: Bool { session.state == .idle && activation == nil && speechSetup == nil }
     var isPreparingSpeech: Bool { speechSetup != nil }
     var canSetUpSpeech: Bool { canStart || (session.state == .error && model.canPrepareSpeech) }
+    var speechIsReady: Bool { preparedWithVocabulary == usesVocabularyModel }
 
-    init() {
+    private var usesVocabularyModel: Bool {
+        if #available(macOS 26, *) { return !vocabularyStore.vocabulary.terms.isEmpty }
+        return false
+    }
+
+    init(vocabulary: CustomVocabularyStore) {
+        vocabularyStore = vocabulary
         model.cancel = { [weak self] in self?.cancel() }
         model.review = { [weak self] in self?.finish(review: true) }
         model.insertTranscript = { [weak self] in self?.requestInsertion() }
@@ -48,6 +56,11 @@ final class DictationController {
                 return
             }
 
+            let vocabulary = self.vocabularyStore.vocabulary
+            let usesVocabularyModel = self.usesVocabularyModel
+            let clean: @Sendable (String) -> String = { text in
+                vocabulary.applyingPreferredSpellings(to: Transcript.removingStutterFragments(from: text))
+            }
             let capture = AudioCapture()
             self.capture = capture
             self.model.audioLevel = capture.level
@@ -56,12 +69,14 @@ final class DictationController {
             capture.start(deviceID: "")
             self.recognition = Task { [weak self] in
                 do {
-                    let text = try await SpeechRecognition.transcribe(capture.stream) { [weak self] text in
+                    let text = try await SpeechRecognition.transcribe(capture.stream, hints: vocabulary.terms) {
+                        [weak self] text in
                         guard let self, self.session.id == id, self.session.state == .recording else { return }
-                        let cleaned = Transcript.removingStutterFragments(from: text)
+                        let cleaned = clean(text)
                         if self.model.liveTranscript != cleaned { self.model.liveTranscript = cleaned }
                     }
-                    self?.didTranscribe(text, id: id, heardSpeech: capture.level.heardSpeech)
+                    self?.didTranscribe(clean(text), id: id, heardSpeech: capture.level.heardSpeech,
+                                        usesVocabularyModel: usesVocabularyModel)
                 } catch is CancellationError {
                     // The controller invalidates the session before cancelling its tasks.
                     self?.fail("Speech recognition was interrupted.", id: id)
@@ -94,6 +109,7 @@ final class DictationController {
     func prepareSpeech() {
         guard canSetUpSpeech else { return }
         let id = session.id
+        let usesVocabularyModel = self.usesVocabularyModel
         if id != nil {
             model.message = "Preparing on-device speech recognition…"
             model.canPrepareSpeech = false
@@ -104,14 +120,14 @@ final class DictationController {
                 guard await Permissions.requestLegacySpeech() else {
                     throw DictationSpeechError.unavailable
                 }
-                try await SpeechRecognition.prepare()
+                try await SpeechRecognition.prepare(usesCustomVocabulary: usesVocabularyModel)
                 ready = true
             } catch {
                 ready = false
             }
             guard let self, !Task.isCancelled else { return }
             self.speechSetup = nil
-            self.speechIsReady = ready
+            self.preparedWithVocabulary = ready ? usesVocabularyModel : nil
             let message = "Speech setup couldn’t finish. Check System Settings or try again."
             if let id {
                 guard self.session.id == id else { return }
@@ -151,7 +167,7 @@ final class DictationController {
         }
     }
 
-    private func didTranscribe(_ text: String, id: UUID, heardSpeech: Bool) {
+    private func didTranscribe(_ text: String, id: UUID, heardSpeech: Bool, usesVocabularyModel: Bool) {
         guard session.id == id else { return }
         if session.state == .recording {
             fail(DictationSpeechError.endedEarly.localizedDescription, id: id)
@@ -162,9 +178,9 @@ final class DictationController {
             return
         }
         guard session.advance(.finalized, for: id) else { return }
-        speechIsReady = true
+        preparedWithVocabulary = usesVocabularyModel
         stopRecognition()
-        model.transcript = Transcript.removingStutterFragments(from: text)
+        model.transcript = text
         if session.state == .inserting {
             commitInsertion(id: id)
         } else {
@@ -239,7 +255,7 @@ final class DictationController {
         insertion = nil
         model.previewExpanded = false
         model.liveTranscript = ""
-        if canPrepare { speechIsReady = false }
+        if canPrepare { preparedWithVocabulary = nil }
         model.message = message
         model.canPrepareSpeech = canPrepare
         model.state = session.state

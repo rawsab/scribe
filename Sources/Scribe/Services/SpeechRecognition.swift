@@ -21,9 +21,9 @@ enum SpeechRecognition {
     typealias Preview = @MainActor @Sendable (String) -> Void
     fileprivate static let locale = Locale(identifier: "en-US")
 
-    static func prepare() async throws {
+    static func prepare(usesCustomVocabulary: Bool) async throws {
         if #available(macOS 26, *) {
-            let module = try await AnalyzerRecognition.module()
+            let module = try await AnalyzerRecognition.module(usesCustomVocabulary: usesCustomVocabulary)
             if let request = try await AssetInventory.assetInstallationRequest(supporting: [module]) {
                 try await request.downloadAndInstall()
             }
@@ -35,11 +35,11 @@ enum SpeechRecognition {
         }
     }
 
-    static func transcribe(_ audio: Audio, preview: @escaping Preview) async throws -> String {
+    static func transcribe(_ audio: Audio, hints: [String], preview: @escaping Preview) async throws -> String {
         if #available(macOS 26, *) {
-            return try await AnalyzerRecognition.transcribe(audio, preview: preview)
+            return try await AnalyzerRecognition.transcribe(audio, hints: hints, preview: preview)
         }
-        return try await transcribeLegacy(audio, preview: preview)
+        return try await transcribeLegacy(audio, hints: hints, preview: preview)
     }
 
     private static func legacyRecognizer() throws -> SFSpeechRecognizer {
@@ -55,13 +55,14 @@ enum SpeechRecognition {
         case completed(LegacyTranscript.Phrase)
     }
 
-    private static func transcribeLegacy(_ audio: Audio, preview: @escaping Preview) async throws -> String {
+    private static func transcribeLegacy(_ audio: Audio, hints: [String], preview: @escaping Preview) async throws -> String {
         let recognizer = try legacyRecognizer()
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.requiresOnDeviceRecognition = true
         request.shouldReportPartialResults = true
         request.addsPunctuation = true
         request.taskHint = .dictation
+        request.contextualStrings = hints
         let (results, continuation) = AsyncThrowingStream<LegacyUpdate, Error>.makeStream()
         let recognition = recognizer.recognitionTask(with: request) { result, error in
             if let result {
@@ -130,8 +131,11 @@ enum SpeechRecognition {
 
 @available(macOS 26, *)
 private enum AnalyzerRecognition {
-    static func module() async throws -> any SpeechModule {
+    static func module(usesCustomVocabulary: Bool) async throws -> any SpeechModule {
         let locale = SpeechRecognition.locale
+        if usesCustomVocabulary, let supported = await DictationTranscriber.supportedLocale(equivalentTo: locale) {
+            return DictationTranscriber(locale: supported, preset: .progressiveLongDictation)
+        }
         if SpeechTranscriber.isAvailable,
            let supported = await SpeechTranscriber.supportedLocale(equivalentTo: locale) {
             return SpeechTranscriber(locale: supported, preset: .progressiveTranscription)
@@ -142,13 +146,17 @@ private enum AnalyzerRecognition {
         throw DictationSpeechError.unavailable
     }
 
-    static func transcribe(_ audio: SpeechRecognition.Audio, preview: @escaping SpeechRecognition.Preview)
+    static func transcribe(
+        _ audio: SpeechRecognition.Audio, hints: [String], preview: @escaping SpeechRecognition.Preview
+    )
         async throws -> String {
-        try await analyze(audio, with: module(), preview: preview)
+        let module = try await module(usesCustomVocabulary: !hints.isEmpty)
+        return try await analyze(audio, with: module, hints: hints, preview: preview)
     }
 
     private static func analyze<Module: SpeechModule>(
-        _ audio: SpeechRecognition.Audio, with module: Module, preview: @escaping SpeechRecognition.Preview
+        _ audio: SpeechRecognition.Audio, with module: Module, hints: [String],
+        preview: @escaping SpeechRecognition.Preview
     )
         async throws -> String {
         guard await AssetInventory.status(forModules: [module]) == .installed else {
@@ -161,6 +169,11 @@ private enum AnalyzerRecognition {
         let conversion = AnalyzerAudioConversion(format: format)
         let inputs = audio.compactMap { try conversion.input(from: $0.pcm) }
         let analyzer = SpeechAnalyzer(modules: [module])
+        if module is DictationTranscriber, !hints.isEmpty {
+            let context = AnalysisContext()
+            context.contextualStrings = [.general: hints]
+            try await analyzer.setContext(context)
+        }
         try await analyzer.prepareToAnalyze(in: format)
 
         return try await withTaskCancellationHandler {
